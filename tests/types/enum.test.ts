@@ -47,9 +47,13 @@ describe('schemaTypeToOpenAPISchema for enums', () => {
         });
     });
 
-    it('marks a nullable enum as nullable', () => {
+    it('marks a nullable enum as nullable and lists null among its values', () => {
         const schema = reflectionTypeToSchema(union(literal('a'), literal('b'), nullType));
-        expect(schemaTypeToOpenAPISchema(schema, {})).toEqual({ type: 'string', enum: ['a', 'b'], nullable: true });
+        expect(schemaTypeToOpenAPISchema(schema, {})).toEqual({
+            type: 'string',
+            enum: ['a', 'b', null],
+            nullable: true,
+        });
     });
 });
 

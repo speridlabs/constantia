@@ -88,10 +88,7 @@ export const schemaTypeToOpenAPISchema = (
 
             if (nonNullTypes?.length === 1) {
                 const baseSchema = schemaTypeToOpenAPISchema(nonNullTypes[0], components) as SchemaObject;
-                if (baseSchema && hasNull) {
-                    baseSchema.nullable = true;
-                }
-                return baseSchema;
+                return hasNull ? asNullable(baseSchema) : baseSchema;
             } else if (nonNullTypes) {
                 const oneOf = nonNullTypes
                     .map((subSchema) => schemaTypeToOpenAPISchema(subSchema, components))
