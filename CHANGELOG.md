@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.4.1](https://github.com/speridlabs/constantia/compare/v2.4.0...v2.4.1) (2026-12-18)
+
+### Bug Fixes
+
+* **openapi:** keep nullable unions valid under oneOf ([#12](https://github.com/speridlabs/constantia/issues/12)) ([74fd216](https://github.com/speridlabs/constantia/commit/74fd216644d47fd2a2c0760339c1f353fdd5beba))
+
 ## [2.4.0](https://github.com/speridlabs/constantia/compare/v2.3.1...v2.4.0) (2026-10-13)
 
 ### Features
