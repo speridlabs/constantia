@@ -13,6 +13,12 @@ import {
     RequestBodyObject,
 } from './types';
 
+const asNullable = (schema: SchemaObject): SchemaObject => ({
+    ...schema,
+    nullable: true,
+    ...(schema.enum && { enum: [...schema.enum, null] }),
+});
+
 export const schemaTypeToOpenAPISchema = (
     schemaType: SchemaType | undefined,
     components: ComponentsObject,
@@ -86,12 +92,15 @@ export const schemaTypeToOpenAPISchema = (
                     baseSchema.nullable = true;
                 }
                 return baseSchema;
-            } else if (schemaType.oneOf) {
-                return {
-                    oneOf: schemaType.oneOf
-                        .map((subSchema) => schemaTypeToOpenAPISchema(subSchema, components))
-                        .filter((s) => s !== undefined) as (SchemaObject | ReferenceObject)[],
-                };
+            } else if (nonNullTypes) {
+                const oneOf = nonNullTypes
+                    .map((subSchema) => schemaTypeToOpenAPISchema(subSchema, components))
+                    .filter((s) => s !== undefined) as (SchemaObject | ReferenceObject)[];
+                if (!hasNull) return { oneOf };
+
+                const typed = oneOf.find((s): s is SchemaObject => 'type' in s);
+                if (!typed) return { oneOf: [...oneOf, { type: 'string', nullable: true, enum: [null] }] };
+                return { oneOf: oneOf.map((s) => (s === typed ? asNullable(typed) : s)) };
             }
             return {};
         }
