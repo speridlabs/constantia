@@ -308,6 +308,8 @@ setLogger({
 
 ## File Handling
 
+In multipart forms, field names such as `user[name]` or `items[0][id]` expand into objects and arrays (indexes up to 999).
+
 Uploaded files are stored as temp files. Important lifecycle methods:
 
 ```typescript

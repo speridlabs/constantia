@@ -18,6 +18,9 @@ import { validateAndTransform } from './validation';
 import { DataStreamResponse, FileStreamResponse } from '../types';
 import * as os from 'os';
 
+const UNSAFE_KEYS = ['__proto__', 'constructor', 'prototype'];
+const ARRAY_INDEX = /^\d{1,3}$/;
+
 declare global {
     namespace Express {
         interface Request {
@@ -529,7 +532,7 @@ class ExpressAdapter implements IFrameworkAdapter {
                             } catch {
                                 throw new BadRequestError('Invalid JSON in request body');
                             }
-                        } else if (value && typeof value === 'object') {
+                        } else if (value && typeof value === 'object' && req.is('multipart/form-data')) {
                             value = this.parseNestedFormFields(value as Record<string, unknown>);
                         }
                         break;
@@ -575,37 +578,36 @@ class ExpressAdapter implements IFrameworkAdapter {
     private parseNestedFormFields(obj: Record<string, unknown>): Record<string, unknown> {
         const result: Record<string, unknown> = {};
 
-        for (const [key, val] of Object.entries(obj)) {
-            if (key.includes('[') && key.includes(']')) {
-                this.setNestedValue(result, key, this.coerceValue(val as string));
+        for (const [name, val] of Object.entries(obj)) {
+            if (name.includes('[') && name.includes(']')) {
+                this.setNestedValue(result, name, name.match(/[^\[\]]+/g) ?? [], this.coerceValue(val as string));
             } else {
-                result[key] = val;
+                this.setNestedValue(result, name, [name], val);
             }
         }
 
         return result;
     }
 
-    private setNestedValue(obj: Record<string, unknown>, path: string, value: unknown): void {
-        const keys = path.match(/[^\[\]]+/g);
-        if (!keys || keys.length === 0) return;
+    private setNestedValue(obj: Record<string, unknown>, name: string, keys: string[], value: unknown): void {
+        let current = obj;
 
-        let current: Record<string, unknown> = obj;
+        for (const [i, key] of keys.entries()) {
+            const isLast = i === keys.length - 1;
+            const isSet = Object.hasOwn(current, key);
+            const isParent = isSet && typeof current[key] === 'object' && current[key] !== null;
 
-        for (let i = 0; i < keys.length - 1; i++) {
-            const key = keys[i];
-            const nextKey = keys[i + 1];
-            const isNextNumeric = /^\d+$/.test(nextKey);
+            const isUnsafe = UNSAFE_KEYS.includes(key) || (Array.isArray(current) && !ARRAY_INDEX.test(key));
+            const isConflict = isLast ? isParent : isSet && !isParent;
+            if (isUnsafe || isConflict) throw new BadRequestError(`Invalid or conflicting form field "${name}"`);
 
-            if (!(key in current)) {
-                current[key] = isNextNumeric ? [] : {};
+            if (isLast) {
+                current[key] = value;
+            } else {
+                if (!isSet) current[key] = /^\d+$/.test(keys[i + 1]) ? [] : {};
+                current = current[key] as Record<string, unknown>;
             }
-
-            current = current[key] as Record<string, unknown>;
         }
-
-        const lastKey = keys[keys.length - 1];
-        current[lastKey] = value;
     }
 
     private coerceValue(value: string): unknown {

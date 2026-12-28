@@ -100,12 +100,12 @@ export const validateAndTransform = (
                 for (const [key, propSchema] of Object.entries(schema.properties)) {
                     const propPath = path ? `${path}.${key}` : key;
                     const objValue = value as Record<string, unknown>;
-                    if (schema.required?.includes(key) && !(key in objValue)) {
+                    if (schema.required?.includes(key) && !Object.hasOwn(objValue, key)) {
                         throw new BadRequestError(
                             `Missing required property "${key}"${pathDisplay ? ` in ${path}` : ''}`,
                         );
                     }
-                    if (key in objValue) {
+                    if (Object.hasOwn(objValue, key)) {
                         result[key] = validateAndTransform(objValue[key], propSchema, paramType, propPath);
                     }
                 }
@@ -115,7 +115,7 @@ export const validateAndTransform = (
                 const objValue = value as Record<string, unknown>;
                 const knownKeys = schema.properties ? new Set(Object.keys(schema.properties)) : new Set<string>();
                 for (const [key, val] of Object.entries(objValue)) {
-                    if (!knownKeys.has(key)) {
+                    if (!knownKeys.has(key) && key !== '__proto__') {
                         const propPath = path ? `${path}.${key}` : key;
                         result[key] = validateAndTransform(val, schema.additionalProperties, paramType, propPath);
                     }
