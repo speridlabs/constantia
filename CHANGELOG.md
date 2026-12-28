@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.5.0](https://github.com/speridlabs/constantia/compare/v2.4.1...v2.5.0) (2026-12-28)
+
+### Features
+
+* harden form fields and raw uploads ([#13](https://github.com/speridlabs/constantia/issues/13)) ([fa30f54](https://github.com/speridlabs/constantia/commit/fa30f54fb6e5d459aceec5ab89ff4f3e8a36a823))
+
 ## [2.4.1](https://github.com/speridlabs/constantia/compare/v2.4.0...v2.4.1) (2026-12-18)
 
 ### Bug Fixes
