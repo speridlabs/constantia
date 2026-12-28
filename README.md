@@ -308,6 +308,10 @@ setLogger({
 
 ## File Handling
 
+In multipart forms, field names such as `user[name]` or `items[0][id]` expand into objects and arrays (indexes up to 999).
+
+`@Files()` without a name also takes a raw, non-multipart body. It is stored once the middlewares have run, and a body over `maxFileSize` (1 GB by default) gets a 413.
+
 Uploaded files are stored as temp files. Important lifecycle methods:
 
 ```typescript

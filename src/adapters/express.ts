@@ -13,10 +13,14 @@ import { File, FileInput } from '../types/files';
 import { BasicContext, type Context, getRequestContext, requestStore } from '../context';
 import { Middleware } from '../types/middleware';
 
-import { BadRequestError, FrameworkError, MissingInjectionError, NotFoundError } from '../errors';
+import { BadRequestError, FrameworkError, MissingInjectionError, NotFoundError, StatusCodeErrorError } from '../errors';
 import { validateAndTransform } from './validation';
 import { DataStreamResponse, FileStreamResponse } from '../types';
-import * as os from 'os';
+import os from 'os';
+
+const UNSAFE_KEYS = ['__proto__', 'constructor', 'prototype'];
+const ARRAY_INDEX = /^\d{1,3}$/;
+const DEFAULT_FILESIZE_LIMIT = 1 * 1024 * 1024 * 1024;
 
 declare global {
     namespace Express {
@@ -177,67 +181,70 @@ class ExpressAdapter implements IFrameworkAdapter {
         const fileParams = route.parameters.filter((p) => p.type === 'file');
 
         if (fileParams.length > 0) {
-            const DEFAULT_FILESIZE_LIMIT = 1 * 1024 * 1024 * 1024;
-
-            const maxFileLimit =
-                fileParams.map((p) => p.options?.maxFileSize ?? 0).reduce((a, b) => Math.max(a, b), 0) ||
-                DEFAULT_FILESIZE_LIMIT;
-
             const totalMaxFiles = fileParams
                 .map((p) => p.options?.maxFiles ?? (p.options?.forceArray ? 10 : 1))
                 .reduce((a, b) => a + b, 0);
 
-            const tmp = os.tmpdir();
-
-            // Auto-detect: multipart → fileupload, raw body → stream to temp file as synthetic File
+            // Raw bodies are stored by the core handler, once the middlewares have accepted the request
             mws.push((req: Request, res: Response, next: NextFunction) => {
-                const ct = req.headers['content-type'] ?? '';
-                if (ct.includes('multipart')) {
-                    return fileupload({
-                        debug: false,
-                        useTempFiles: true,
-                        tempFileDir: tmp,
-                        abortOnLimit: true,
-                        safeFileNames: true,
-                        preserveExtension: 5,
-                        limits: {
-                            fileSize: maxFileLimit,
-                            files: totalMaxFiles,
-                        },
-                    })(req, res, next);
-                }
+                if (!this.isMultipart(req)) return next();
 
-                const tempPath = path.join(tmp, `raw-${crypto.randomUUID()}`);
-                const ws = fs.createWriteStream(tempPath);
-                let size = 0;
-
-                req.on('data', (chunk: Buffer) => {
-                    size += chunk.length;
-                });
-                req.pipe(ws);
-
-                ws.on('finish', () => {
-                    const md5 = crypto.randomUUID().replace(/-/g, '');
-                    req.rawBodyFile = new File({
-                        md5,
-                        name: 'raw-body',
-                        data: Buffer.alloc(0),
-                        size,
-                        mimetype: ct || 'application/octet-stream',
-                        truncated: false,
-                        tempFilePath: tempPath,
-                        mv: (_p, cb) => {
-                            fs.rename(tempPath, _p, (err) => cb(err as Error));
-                        },
-                    });
-                    next();
-                });
-
-                ws.on('error', () => next(new Error('Failed to buffer raw body')));
+                fileupload({
+                    debug: false,
+                    useTempFiles: true,
+                    tempFileDir: os.tmpdir(),
+                    abortOnLimit: true,
+                    safeFileNames: true,
+                    preserveExtension: 5,
+                    limits: {
+                        fileSize: this.getMaxFileSize(route),
+                        files: totalMaxFiles,
+                    },
+                })(req, res, next);
             });
         }
 
         return mws;
+    }
+
+    private isMultipart(req: Request): boolean {
+        return (req.headers['content-type'] ?? '').includes('multipart');
+    }
+
+    private getMaxFileSize(route: RouteMetadata): number {
+        return Math.max(...route.parameters.map((p) => p.options?.maxFileSize ?? 0)) || DEFAULT_FILESIZE_LIMIT;
+    }
+
+    private async storeRawBody(req: Request, maxFileSize: number): Promise<void> {
+        const tempFilePath = path.join(os.tmpdir(), `raw-${crypto.randomUUID()}`);
+        let size = 0;
+
+        const chunksWithinLimit = async function* () {
+            for await (const chunk of req) {
+                size += chunk.length;
+                if (size <= maxFileSize) yield chunk;
+            }
+        };
+
+        try {
+            await fs.promises.writeFile(tempFilePath, chunksWithinLimit());
+            if (size > maxFileSize) throw new StatusCodeErrorError(`Body exceeds ${maxFileSize} bytes`, 413);
+        } catch (err) {
+            await fs.promises.rm(tempFilePath, { force: true });
+            throw (err as NodeJS.ErrnoException).code === 'ECONNRESET' ? new BadRequestError('Request aborted') : err;
+        }
+
+        req.rawBodyFile = new File({
+            md5: crypto.randomUUID().replace(/-/g, ''),
+            name: 'raw-body',
+            data: Buffer.alloc(0),
+            size,
+            mimetype: req.headers['content-type'] ?? 'application/octet-stream',
+            truncated: false,
+            tempFilePath,
+            mv: (target, cb) => fs.rename(tempFilePath, target, (err) => cb(err as Error)),
+        });
+        req.uploadedFiles = [req.rawBodyFile];
     }
 
     private async runPipeline(mws: Middleware[], ctx: Context): Promise<void> {
@@ -253,9 +260,13 @@ class ExpressAdapter implements IFrameworkAdapter {
     }
 
     private makeCoreHandler(route: RouteMetadata, controller: unknown): Middleware {
+        const hasFileParam = route.parameters.some((p) => p.type === 'file');
+
         return async (ctx, next) => {
             const req = ctx.request as Request;
             const res = ctx.response as Response;
+
+            if (hasFileParam && !this.isMultipart(req)) await this.storeRawBody(req, this.getMaxFileSize(route));
 
             const args = this.extractParameters(req, route.parameters, ctx);
             const result = await route.handler.apply(controller, args);
@@ -430,6 +441,7 @@ class ExpressAdapter implements IFrameworkAdapter {
                     }
                 }
 
+                req.uploadedFiles = [...(req.uploadedFiles ?? []), ...[namedFiles[p.name!]].flat()];
                 delete (req.files as Record<string, unknown>)[p.name!];
             }
 
@@ -466,28 +478,17 @@ class ExpressAdapter implements IFrameworkAdapter {
                                 if (arr.length === 0 && param.required)
                                     throw new BadRequestError(`File "${param.name}" not found`);
                                 value = arr;
-                                req.uploadedFiles = req.uploadedFiles ?? [];
-                                req.uploadedFiles.push(...arr);
                             } else {
                                 if (!stored && param.required)
                                     throw new BadRequestError(`File "${param.name}" not found`);
 
-                                if (stored) {
-                                    const singleFile = Array.isArray(stored) ? stored[0] : stored;
-                                    value = singleFile;
-                                    req.uploadedFiles = req.uploadedFiles ?? [];
-                                    req.uploadedFiles.push(singleFile);
-                                } else {
-                                    value = undefined;
-                                }
+                                value = Array.isArray(stored) ? stored[0] : stored;
                             }
                         } else {
                             if (!req.files && req.rawBodyFile) {
                                 const rbf = req.rawBodyFile;
                                 value = param.options?.forceArray ? [rbf] : rbf;
                                 req.rawBodyFile = undefined;
-                                req.uploadedFiles = req.uploadedFiles ?? [];
-                                req.uploadedFiles.push(rbf);
                                 break;
                             }
 
@@ -529,7 +530,7 @@ class ExpressAdapter implements IFrameworkAdapter {
                             } catch {
                                 throw new BadRequestError('Invalid JSON in request body');
                             }
-                        } else if (value && typeof value === 'object') {
+                        } else if (value && typeof value === 'object' && req.is('multipart/form-data')) {
                             value = this.parseNestedFormFields(value as Record<string, unknown>);
                         }
                         break;
@@ -575,37 +576,36 @@ class ExpressAdapter implements IFrameworkAdapter {
     private parseNestedFormFields(obj: Record<string, unknown>): Record<string, unknown> {
         const result: Record<string, unknown> = {};
 
-        for (const [key, val] of Object.entries(obj)) {
-            if (key.includes('[') && key.includes(']')) {
-                this.setNestedValue(result, key, this.coerceValue(val as string));
+        for (const [name, val] of Object.entries(obj)) {
+            if (name.includes('[') && name.includes(']')) {
+                this.setNestedValue(result, name, name.match(/[^\[\]]+/g) ?? [], this.coerceValue(val as string));
             } else {
-                result[key] = val;
+                this.setNestedValue(result, name, [name], val);
             }
         }
 
         return result;
     }
 
-    private setNestedValue(obj: Record<string, unknown>, path: string, value: unknown): void {
-        const keys = path.match(/[^\[\]]+/g);
-        if (!keys || keys.length === 0) return;
+    private setNestedValue(obj: Record<string, unknown>, name: string, keys: string[], value: unknown): void {
+        let current = obj;
 
-        let current: Record<string, unknown> = obj;
+        for (const [i, key] of keys.entries()) {
+            const isLast = i === keys.length - 1;
+            const isSet = Object.hasOwn(current, key);
+            const isParent = isSet && typeof current[key] === 'object' && current[key] !== null;
 
-        for (let i = 0; i < keys.length - 1; i++) {
-            const key = keys[i];
-            const nextKey = keys[i + 1];
-            const isNextNumeric = /^\d+$/.test(nextKey);
+            const isUnsafe = UNSAFE_KEYS.includes(key) || (Array.isArray(current) && !ARRAY_INDEX.test(key));
+            const isConflict = isLast ? isParent : isSet && !isParent;
+            if (isUnsafe || isConflict) throw new BadRequestError(`Invalid or conflicting form field "${name}"`);
 
-            if (!(key in current)) {
-                current[key] = isNextNumeric ? [] : {};
+            if (isLast) {
+                current[key] = value;
+            } else {
+                if (!isSet) current[key] = /^\d+$/.test(keys[i + 1]) ? [] : {};
+                current = current[key] as Record<string, unknown>;
             }
-
-            current = current[key] as Record<string, unknown>;
         }
-
-        const lastKey = keys[keys.length - 1];
-        current[lastKey] = value;
     }
 
     private coerceValue(value: string): unknown {
